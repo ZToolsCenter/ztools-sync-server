@@ -4,6 +4,8 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -21,6 +23,7 @@ type WSHandler struct {
 	hub              *Hub
 	activityObserver ActivityObserver
 	upgrader         websocket.Upgrader
+	compactPercent   int
 }
 
 // ActivityEvent describes authenticated synchronization traffic without prescribing analytics storage.
@@ -40,7 +43,17 @@ func NewWSHandler(authService *auth.Service, syncService *syncsvc.Service, hub *
 
 // NewWSHandlerWithObserver creates a protocol handler with an optional external activity hook.
 func NewWSHandlerWithObserver(authService *auth.Service, syncService *syncsvc.Service, hub *Hub, observer ActivityObserver) *WSHandler {
+	percent := 100
+	if raw := os.Getenv("SYNC_COMPACT_PULL_PERCENT"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 0 || n > 100 {
+			log.Print("[Pull] invalid SYNC_COMPACT_PULL_PERCENT; using full histories")
+			n = 0
+		}
+		percent = n
+	}
 	return &WSHandler{
+		compactPercent:   percent,
 		auth:             authService,
 		sync:             syncService,
 		hub:              hub,
@@ -148,6 +161,7 @@ func (h *WSHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if clientProtocolVersion < 1 {
 				clientProtocolVersion = 1
 			}
+			peer.paged.Store(msg.PagedPull && clientProtocolVersion >= store.ProtocolVersion)
 			h.hub.Add(uid, deviceID, peer)
 			_ = h.sync.UpsertDeviceState(uid, deviceID, msg.DeviceName)
 			h.observeActivity(uid, deviceID, r)
@@ -161,6 +175,7 @@ func (h *WSHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				Features: map[string]bool{
 					"revisionRetention": true,
 					"snapshotPull":      true,
+					"pagedPull":         peer.paged.Load(),
 				},
 			})
 		case "pull":
@@ -169,6 +184,15 @@ func (h *WSHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			if err := h.sendPull(connectionContext, peer, uid, msg, clientProtocolVersion); err != nil {
+				return
+			}
+			h.observeActivity(uid, deviceID, r)
+		case "pull_page":
+			if uid == "" || !peer.paged.Load() {
+				_ = peer.WriteJSON(syncsvc.ServerMessage{Type: "error", Message: "Paged pull was not negotiated"})
+				continue
+			}
+			if err := h.sendPage(connectionContext, peer, uid, msg); err != nil {
 				return
 			}
 			h.observeActivity(uid, deviceID, r)

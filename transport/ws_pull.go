@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"time"
@@ -15,6 +16,34 @@ import (
 type pullWriteStats struct {
 	changes int
 	bytes   int64
+}
+
+func (h *WSHandler) sendPage(ctx context.Context, peer *webSocketConnection, uid string, req syncsvc.ClientMessage) (err error) {
+	start := time.Now()
+	n := 0
+	defer func() {
+		hash := sha256.Sum256([]byte(uid))
+		log.Printf("[PullPage] user=%x since=%d bytes=%d duration=%s error=%v", hash[:6], req.Since, n, time.Since(start).Round(time.Millisecond), err)
+	}()
+	page, err := h.sync.PageChanges(ctx, uid, req)
+	if err != nil {
+		return err
+	}
+	body, err := json.Marshal(page)
+	if err != nil {
+		return err
+	}
+	n = len(body)
+	if n > syncsvc.PullPageBytes {
+		return errors.New("encoded pull page exceeded budget")
+	}
+	peer.writeMu.Lock()
+	defer peer.writeMu.Unlock()
+	if err := peer.conn.SetWriteDeadline(time.Now().Add(time.Minute)); err != nil {
+		return err
+	}
+	defer peer.conn.SetWriteDeadline(time.Time{})
+	return peer.conn.WriteMessage(websocket.TextMessage, body)
 }
 
 type pullWriter struct {
@@ -138,13 +167,11 @@ func (h *WSHandler) sendPull(parent context.Context, peer *webSocketConnection, 
 		return err
 	}
 	message := syncsvc.ServerMessage{Type: "changes", SyncEpoch: epoch, Snapshot: snapshot, Reset: snapshot}
-	stats, err := peer.writePull(ctx, message, func(consume syncsvc.ChangeConsumer) (int64, error) {
-		if snapshot {
-			return h.sync.StreamSnapshotChanges(ctx, uid, consume)
-		}
-		return h.sync.StreamChanges(ctx, uid, request.Since, protocolVersion, consume)
-	})
 	uidHash := sha256.Sum256([]byte(uid))
-	log.Printf("[Pull] user=%x protocol=%d snapshot=%t requested_snapshot=%t since=%d changes=%d bytes=%d duration=%s error=%v", uidHash[:6], protocolVersion, snapshot, request.Snapshot, request.Since, stats.changes, stats.bytes, time.Since(started).Round(time.Millisecond), err)
+	compact := int(uidHash[0])*100/256 < h.compactPercent
+	stats, err := peer.writePull(ctx, message, func(consume syncsvc.ChangeConsumer) (int64, error) {
+		return h.sync.StreamPull(ctx, uid, request.Since, protocolVersion, snapshot, compact, consume)
+	})
+	log.Printf("[Pull] user=%x protocol=%d snapshot=%t requested_snapshot=%t since=%d changes=%d bytes=%d duration=%s error=%v compact=%t", uidHash[:6], protocolVersion, snapshot, request.Snapshot, request.Since, stats.changes, stats.bytes, time.Since(started).Round(time.Millisecond), err, compact && protocolVersion >= 2)
 	return err
 }

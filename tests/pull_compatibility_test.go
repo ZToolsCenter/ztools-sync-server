@@ -48,11 +48,21 @@ func TestLargeBacklogSnapshotPreservesV1AndV2Clients(t *testing.T) {
 	if len(leaves) != 3 {
 		t.Fatalf("snapshot dropped current branches or tombstones: %d", len(leaves))
 	}
+	parents := map[string]string{}
 	for _, raw := range leaves {
 		change := raw.(map[string]any)
 		history := change["revisionHistory"].([]any)
 		if change["docId"] == "doc" {
-			if len(history) != 601 || history[600] != "1-chain" || change["winnerRev"] != "601-right" {
+			for i := 1; i < len(history); i++ {
+				parents[history[i-1].(string)] = history[i].(string)
+			}
+			depth := 1
+			last := change["rev"].(string)
+			for parents[last] != "" && depth <= 601 {
+				last = parents[last]
+				depth++
+			}
+			if depth != 601 || last != "1-chain" || change["winnerRev"] != "601-right" {
 				t.Fatalf("snapshot lost complete ancestry or winner: rev=%v ancestors=%d", change["rev"], len(history))
 			}
 		} else if change["docId"] != "gone" || change["deleted"] != true || change["doc"] != nil || len(history) != 2 {

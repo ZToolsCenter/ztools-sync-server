@@ -2,6 +2,7 @@ package transport
 
 import (
 	stdsync "sync"
+	"sync/atomic"
 
 	"github.com/gorilla/websocket"
 
@@ -16,6 +17,7 @@ type Hub struct {
 type webSocketConnection struct {
 	conn    *websocket.Conn
 	writeMu stdsync.Mutex
+	paged   atomic.Bool
 }
 
 /**
@@ -127,7 +129,11 @@ func (h *Hub) Broadcast(change syncsvc.Broadcast) {
 
 	msg := syncsvc.ServerMessage{Type: "change", Change: &change.Change}
 	for _, conn := range targets {
-		_ = conn.WriteJSON(msg)
+		if conn.paged.Load() {
+			_ = conn.WriteJSON(syncsvc.ServerMessage{Type: "pull_available", Seq: change.Change.Seq})
+		} else {
+			_ = conn.WriteJSON(msg)
+		}
 	}
 }
 

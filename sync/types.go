@@ -38,6 +38,8 @@ type CheckpointPayload struct {
 }
 
 type ClientMessage struct {
+	PagedPull       bool               `json:"pagedPull,omitempty"`
+	Cursor          *PullCursor        `json:"cursor,omitempty"`
 	Type            string             `json:"type"`
 	Token           string             `json:"token,omitempty"`
 	DeviceID        string             `json:"deviceId,omitempty"`

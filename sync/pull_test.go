@@ -67,9 +67,9 @@ func TestLargePullRetainsBoundedHistoryMemory(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	seq, err := service.StreamChanges(context.Background(), "owner", 0, 2, func(change FullChangeEntry) error {
+	seq, err := service.StreamPull(context.Background(), "owner", 0, 2, false, true, func(change FullChangeEntry) error {
 		observed++
-		if change.Seq != int64(observed) || len(change.RevisionHistory) != observed || change.RevisionHistory[0] != change.Rev || change.RevisionHistory[observed-1] != "1-fixture" {
+		if change.Seq != int64(observed) || len(change.RevisionHistory) != min(observed, 2) || change.RevisionHistory[0] != change.Rev || (observed > 1 && change.RevisionHistory[1] != fmt.Sprintf("%d-fixture", observed-1)) {
 			t.Fatalf("history or sequence changed at revision %d", observed)
 		}
 		if observed%3000 == 0 {

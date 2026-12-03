@@ -18,6 +18,7 @@ var ErrPullHistoryTooLarge = errors.New("document revision history exceeds the s
 type revisionHistoryCacheEntry struct {
 	docID   string
 	parents map[string]string
+	sent    map[string]bool
 }
 
 // revisionHistoryReader keeps only parent links, scoped to one user's pull request.
@@ -33,6 +34,9 @@ type revisionHistoryReader struct {
 	history    []string
 	visited    map[string]bool
 	normalized map[string]bool
+	compact    bool
+	anchorDoc  string
+	anchorRev  string
 }
 
 func newRevisionHistoryReader(repo *repository.Repository, uid string) *revisionHistoryReader {
@@ -64,8 +68,7 @@ func (r *revisionHistoryReader) WithHistory(docID string, rev string, consume fu
 		return err
 	}
 	r.history = r.history[:0]
-	clear(r.visited)
-	clear(r.normalized)
+	sent := r.entries[docID].Value.(revisionHistoryCacheEntry).sent
 	for steps := 0; rev != "" && !r.visited[rev]; steps++ {
 		if steps%256 == 0 {
 			if err := r.ctx.Err(); err != nil {
@@ -77,9 +80,26 @@ func (r *revisionHistoryReader) WithHistory(docID string, rev string, consume fu
 			r.history = append(r.history, normalized)
 			r.normalized[normalized] = true
 		}
+		if steps > 0 && (sent[rev] || docID == r.anchorDoc && rev == r.anchorRev) {
+			break
+		}
 		rev = parents[rev]
 	}
-	return consume(r.history)
+	err = consume(r.history)
+	if err == nil && r.compact {
+		for _, id := range r.history {
+			sent[id] = true
+		}
+	}
+	// A long first chain must not make clearing the scratch maps expensive
+	// for every two-element descendant afterwards.
+	if len(r.visited) > 1024 {
+		r.visited, r.normalized = make(map[string]bool), make(map[string]bool)
+	} else {
+		clear(r.visited)
+		clear(r.normalized)
+	}
+	return err
 }
 
 func (r *revisionHistoryReader) parents(docID string) (map[string]string, error) {
@@ -116,7 +136,7 @@ func (r *revisionHistoryReader) parents(docID string) (map[string]string, error)
 		r.linkCount -= len(entry.parents)
 		r.order.Remove(oldest)
 	}
-	r.entries[docID] = r.order.PushFront(revisionHistoryCacheEntry{docID: docID, parents: parents})
+	r.entries[docID] = r.order.PushFront(revisionHistoryCacheEntry{docID: docID, parents: parents, sent: make(map[string]bool)})
 	r.linkCount += len(parents)
 	return parents, nil
 }

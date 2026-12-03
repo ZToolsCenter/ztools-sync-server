@@ -48,6 +48,19 @@ func (s *Service) ShouldSnapshotPull(ctx context.Context, uid string, since int6
 // StreamChanges emits the existing complete changes response with bounded memory.
 // It never advances a device checkpoint; only the client can acknowledge a result.
 func (s *Service) StreamChanges(ctx context.Context, uid string, since int64, clientProtocolVersion int, consume ChangeConsumer) (int64, error) {
+	return s.streamChanges(ctx, uid, since, clientProtocolVersion, false, consume)
+}
+
+// StreamPull selects the wire representation independently of the in-process API.
+func (s *Service) StreamPull(ctx context.Context, uid string, since int64, protocol int, snapshot, compact bool, consume ChangeConsumer) (int64, error) {
+	compact = compact && protocol >= store.ProtocolVersion
+	if snapshot {
+		return s.streamSnapshotChanges(ctx, uid, compact, consume)
+	}
+	return s.streamChanges(ctx, uid, since, protocol, compact, consume)
+}
+
+func (s *Service) streamChanges(ctx context.Context, uid string, since int64, clientProtocolVersion int, compact bool, consume ChangeConsumer) (int64, error) {
 	ctx, cancel := context.WithTimeout(ctx, MaxPullDuration)
 	defer cancel()
 	release, err := s.pulls.acquire(ctx, uid)
@@ -61,6 +74,7 @@ func (s *Service) StreamChanges(ctx context.Context, uid string, since int64, cl
 		return since, err
 	}
 	histories := newRevisionHistoryReader(repo, uid)
+	histories.compact = compact
 	after, lastSeq := since, since
 	for after < through {
 		logs, err := repo.ChangelogPage(uid, after, through, pullPageSize)
@@ -91,6 +105,10 @@ func (s *Service) StreamChanges(ctx context.Context, uid string, since int64, cl
 // StreamSnapshotChanges emits current leaves without loading all snapshot bodies.
 // The sequence is captured before enumeration so concurrent writes are never skipped.
 func (s *Service) StreamSnapshotChanges(ctx context.Context, uid string, consume ChangeConsumer) (int64, error) {
+	return s.streamSnapshotChanges(ctx, uid, false, consume)
+}
+
+func (s *Service) streamSnapshotChanges(ctx context.Context, uid string, compact bool, consume ChangeConsumer) (int64, error) {
 	ctx, cancel := context.WithTimeout(ctx, MaxPullDuration)
 	defer cancel()
 	release, err := s.pulls.acquire(ctx, uid)
@@ -104,6 +122,7 @@ func (s *Service) StreamSnapshotChanges(ctx context.Context, uid string, consume
 		return 0, err
 	}
 	histories := newRevisionHistoryReader(repo, uid)
+	histories.compact = compact
 	afterDoc, afterRev, currentDoc, winnerRev := "", "", "", ""
 	for first := true; ; first = false {
 		rows, err := repo.LeafRevisionHeadersPage(uid, afterDoc, afterRev, first, pullPageSize)
@@ -173,11 +192,15 @@ func emitRevision(ctx context.Context, repo *repository.Repository, histories *r
 	if err != nil {
 		return err
 	}
-	return histories.WithHistory(docID, rev, func(history []string) error {
+	write := func(history []string) error {
 		change := buildDocChangeFromRevisionWithAttachmentsAndHistory(revision, attachments, nil, seq, winnerRev, resolution)
 		change.RevisionHistory = history
 		return consume(change)
-	})
+	}
+	if histories.anchorDoc == docID && histories.anchorRev != "" && revision.ParentRev == histories.anchorRev {
+		return write([]string{rev, revision.ParentRev})
+	}
+	return histories.WithHistory(docID, rev, write)
 }
 
 // collectChanges preserves the in-process slice API. Network handlers use the
