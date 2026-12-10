@@ -14,12 +14,33 @@ import (
 )
 
 type AttachmentHandler struct {
-	auth *auth.Service
-	sync *syncsvc.Service
+	auth         *auth.Service
+	sync         *syncsvc.Service
+	accessPolicy SyncAccessPolicy
 }
 
 func NewAttachmentHandler(authService *auth.Service, syncService *syncsvc.Service) *AttachmentHandler {
-	return &AttachmentHandler{auth: authService, sync: syncService}
+	return NewAttachmentHandlerWithAccessPolicy(authService, syncService, nil)
+}
+
+// NewAttachmentHandlerWithAccessPolicy applies an optional policy to authenticated attachment requests.
+func NewAttachmentHandlerWithAccessPolicy(authService *auth.Service, syncService *syncsvc.Service, accessPolicy SyncAccessPolicy) *AttachmentHandler {
+	return &AttachmentHandler{auth: authService, sync: syncService, accessPolicy: accessPolicy}
+}
+
+func (h *AttachmentHandler) authorize(w http.ResponseWriter, r *http.Request) (string, bool) {
+	uid, ok := bearerUID(h.auth, r)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Unauthorized"})
+		return "", false
+	}
+	if h.accessPolicy != nil {
+		if _, err := h.accessPolicy(r.Context(), uid); err != nil {
+			writeSyncAccessError(w, err)
+			return "", false
+		}
+	}
+	return uid, true
 }
 
 func (h *AttachmentHandler) List(w http.ResponseWriter, r *http.Request) {
@@ -31,9 +52,8 @@ func (h *AttachmentHandler) List(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "Not found"})
 		return
 	}
-	uid, ok := bearerUID(h.auth, r)
+	uid, ok := h.authorize(w, r)
 	if !ok {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Unauthorized"})
 		return
 	}
 	rows, err := h.sync.ListAttachments(uid)
@@ -61,9 +81,8 @@ func (h *AttachmentHandler) List(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *AttachmentHandler) Item(w http.ResponseWriter, r *http.Request) {
-	uid, ok := bearerUID(h.auth, r)
+	uid, ok := h.authorize(w, r)
 	if !ok {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Unauthorized"})
 		return
 	}
 	docID := strings.TrimPrefix(r.URL.Path, "/api/sync/attachments/")
@@ -165,9 +184,8 @@ func (h *AttachmentHandler) BlobMeta(w http.ResponseWriter, r *http.Request, uid
 }
 
 func (h *AttachmentHandler) Compact(w http.ResponseWriter, r *http.Request) {
-	uid, ok := bearerUID(h.auth, r)
+	uid, ok := h.authorize(w, r)
 	if !ok {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Unauthorized"})
 		return
 	}
 	graceMs := int64(24 * 60 * 60 * 1000)

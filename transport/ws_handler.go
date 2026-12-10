@@ -22,6 +22,7 @@ type WSHandler struct {
 	sync             *syncsvc.Service
 	hub              *Hub
 	activityObserver ActivityObserver
+	accessPolicy     SyncAccessPolicy
 	upgrader         websocket.Upgrader
 	compactPercent   int
 }
@@ -43,6 +44,11 @@ func NewWSHandler(authService *auth.Service, syncService *syncsvc.Service, hub *
 
 // NewWSHandlerWithObserver creates a protocol handler with an optional external activity hook.
 func NewWSHandlerWithObserver(authService *auth.Service, syncService *syncsvc.Service, hub *Hub, observer ActivityObserver) *WSHandler {
+	return NewWSHandlerWithAccessPolicy(authService, syncService, hub, observer, nil)
+}
+
+// NewWSHandlerWithAccessPolicy adds an optional sync-only access policy.
+func NewWSHandlerWithAccessPolicy(authService *auth.Service, syncService *syncsvc.Service, hub *Hub, observer ActivityObserver, accessPolicy SyncAccessPolicy) *WSHandler {
 	percent := 100
 	if raw := os.Getenv("SYNC_COMPACT_PULL_PERCENT"); raw != "" {
 		n, err := strconv.Atoi(raw)
@@ -58,6 +64,7 @@ func NewWSHandlerWithObserver(authService *auth.Service, syncService *syncsvc.Se
 		sync:             syncService,
 		hub:              hub,
 		activityObserver: observer,
+		accessPolicy:     accessPolicy,
 		upgrader: websocket.Upgrader{
 			CheckOrigin: func(r *http.Request) bool { return true },
 		},
@@ -125,6 +132,8 @@ func (h *WSHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	})
 	defer authTimer.Stop()
+	var access syncAccessLease
+	defer access.stop()
 
 	for {
 		var msg syncsvc.ClientMessage
@@ -134,11 +143,20 @@ func (h *WSHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-connectionContext.Done():
 			return
+		case <-access.wakeup:
+			if !access.refresh(connectionContext, h.accessPolicy, uid, peer) {
+				return
+			}
+			continue
 		case next, ok := <-messages:
 			if !ok {
 				return
 			}
 			msg = next
+		}
+		// Give the deadline priority even when the timer and a message become ready together.
+		if msg.Type != "auth" && access.expired() && !access.refresh(connectionContext, h.accessPolicy, uid, peer) {
+			return
 		}
 		switch msg.Type {
 		case "auth":
@@ -149,6 +167,12 @@ func (h *WSHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			authTimer.Stop()
+			if !access.refresh(connectionContext, h.accessPolicy, verifiedUID, peer) {
+				return
+			}
+			if uid != "" {
+				h.hub.Remove(uid, deviceID, peer)
+			}
 			uid = verifiedUID
 			authenticated.Store(true)
 			deviceID = msg.DeviceID
